@@ -1,2 +1,4 @@
 *~
 .*.d
+scad_parse.erl
+scad_scan.erl

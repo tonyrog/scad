@@ -23,7 +23,9 @@
 	 rotate/2,rotate/3,
 	 translate/2,translate/3,
 	 scale/2,scale/3]).
+%% demo
 -export([file/1, demo/0,demo_car/0,demo_car_h/0, demo_robot_h/0]).
+-export([demo_bool/0]).
 %% -compile(export_all).
 -include("scad.hrl").
 
@@ -41,10 +43,9 @@
 -record(node,
 	{
 	 type = none :: node_type(),
-	 id = 0      :: node_id(),  %% root get node id = 0
-	 parent = -1 :: node_id(),  %% no parent (for root)
-	 wid = -1    :: integer(),  %% wings object id (when applicable)
-	 vs = <<>>   :: binary(),   %% original vertices (when applicable)
+	 id = 0      :: node_id(),    %% root get node id = 0
+	 parent = -1 :: node_id(),    %% no parent (for root)
+	 wids = []   :: [{integer(),binary()}], %% wings id and vertices
 	 %% combined transformation matrix parents
 	 ctm = identity    ::identity | e3d_mat:compact_matrix(),
 	 %% local transformation matrix
@@ -71,6 +72,23 @@ demo() ->
 		     [cylinder(4.0,0.9,[{center,true},{'$fn',100}])])
 	     ]),
     create_tree(Tree).
+
+demo_bool() ->
+    scad_wings:start_wings(),
+    scad_wings:clear(),
+    Tree = 
+	[
+	 translate([15.0,15.0,0.0], 
+		   union([cube(6, [{center,true}]), sphere(8)])),
+	 translate([15.0,-15.0,0.0], 
+		   intersection([cube(6,[{center,true}]), sphere(8)])),
+	 translate([-15.0,15.0,0.0], 
+		   difference([cube(6,[{center,true}]), sphere(8)])),
+	 translate([-15.0,-15.0,0.0], 
+		   difference([sphere(8),cube(6,[{center,true}])]))
+	],
+    create_tree(Tree).
+
 
 demo_car() ->
     scad_wings:start_wings(),
@@ -336,17 +354,12 @@ create_node(#object{type=Type,params=Params,children=Children},
 	union ->
 	    {IDs,Tree1} = create_nodes(Children,Tree,IDGen,ID,Scope),
 	    #{ ctm := Ctm, color := Color } = Scope,
-	    %% create a group object here?
-	    N = #node{type=union,id=ID,parent=ParentID,
-		      color=Color,name=Name,
-		      ctm=Ctm,ltm=e3d_mat:identity(),
-		      params=Params,children=IDs},
-	    {ID,Tree1#{ID => N}};
-	difference ->
-	    {IDs,Tree1} = create_nodes(Children,Tree,IDGen,ID,Scope),
-	    #{ ctm := Ctm, color := Color } = Scope,
-	    %% create a group object here?
-	    N = #node{type=difference,id=ID,parent=ParentID,
+	    WIDs = wid_children(IDs, Tree1),
+	    io:format("union: wids=~w\n",[WIDs]),
+	    WIDs1 = scad_wings:union(WIDs, Scope),
+	    io:format("union: result=~w\n",[WIDs1]),
+	    WIDvs = [{WID,scad_wings:get_vp(WID)} || WID <- WIDs1],
+	    N = #node{type=union,id=ID,wids=WIDvs,parent=ParentID,
 		      color=Color,name=Name,
 		      ctm=Ctm,ltm=e3d_mat:identity(),
 		      params=Params,children=IDs},
@@ -355,7 +368,28 @@ create_node(#object{type=Type,params=Params,children=Children},
 	    {IDs,Tree1} = create_nodes(Children,Tree,IDGen,ID,Scope),
 	    #{ ctm := Ctm, color := Color } = Scope,
 	    %% create a group object here?
-	    N = #node{type=intersection,id=ID,parent=ParentID,
+	    WIDs = wid_children(IDs, Tree1),
+	    io:format("intersect: wids=~w\n",[WIDs]),
+	    WIDs1 = scad_wings:intersection(WIDs, Scope),
+	    io:format("intersect: result=~w\n",[WIDs1]),
+	    WIDvs = [{WID,scad_wings:get_vp(WID)} || WID <- WIDs1],
+	    N = #node{type=intersection,id=ID,wids=WIDvs,
+		      parent=ParentID,
+		      color=Color,name=Name,
+		      ctm=Ctm,ltm=e3d_mat:identity(),
+		      params=Params,children=IDs},
+	    {ID,Tree1#{ID => N}};
+	difference ->
+	    {IDs,Tree1} = create_nodes(Children,Tree,IDGen,ID,Scope),
+	    #{ ctm := Ctm, color := Color } = Scope,
+	    WIDs = wid_children(IDs, Tree1),
+	    io:format("differense: wids=~w\n",[WIDs]),
+	    WIDs1 = scad_wings:difference(WIDs, Scope),
+	    io:format("differense: result=~w\n",[WIDs1]),
+	    WIDvs = [{WID,scad_wings:get_vp(WID)} || WID <- WIDs1],
+
+	    N = #node{type=difference,id=ID,wids=WIDvs,
+		      parent=ParentID,
 		      color=Color,name=Name,
 		      ctm=Ctm,ltm=e3d_mat:identity(),
 		      params=Params,children=IDs},
@@ -397,26 +431,26 @@ create_node(#object{type=Type,params=Params,children=Children},
 	cube ->
 	    {IDs,Tree1} = create_nodes(Children,Tree,IDGen,ID,Scope),
 	    #{ ctm := Ctm, color := Color } = Scope,
-	    {WID,Vs} = scad_wings:r_cube_(Params, [], Scope),
-	    N = #node{type=cube,id=ID,wid=WID,vs=Vs,parent=ParentID,
+	    {WID,Vs} = scad_wings:cube(Params, [], Scope),
+            N = #node{type=cube,id=ID,wids=[{WID,Vs}],parent=ParentID,
 		      color=Color,name=Name,
 		      ctm=Ctm,ltm=e3d_mat:identity(),
 		      params=Params,children=IDs},
 	    {ID,Tree1#{ID => N}};
 	sphere ->
 	    {IDs,Tree1} = create_nodes(Children,Tree,IDGen,ID,Scope),
-	    {WID,Vs} = scad_wings:r_sphere_(Params, [], Scope),
+	    {WID,Vs} = scad_wings:sphere(Params, [], Scope),
 	    #{ ctm := Ctm, color := Color } = Scope,
-	    N = #node{type=sphere,id=ID,wid=WID,vs=Vs,parent=ParentID,
+	    N = #node{type=sphere,id=ID,wids=[{WID,Vs}],parent=ParentID,
 		      color=Color,name=Name,
 		      ctm=Ctm,ltm=e3d_mat:identity(),
 		      params=Params,children=IDs},
 	    {ID,Tree1#{ID => N}};
 	cylinder ->
 	    {IDs,Tree1} = create_nodes(Children,Tree,IDGen,ID,Scope),
-	    {WID,Vs} = scad_wings:r_cylinder_(Params, [], Scope),
+	    {WID,Vs} = scad_wings:cylinder(Params, [], Scope),
 	    #{ ctm := Ctm, color := Color } = Scope,
-	    N = #node{type=cylinder,id=ID,wid=WID,vs=Vs,parent=ParentID,
+	    N = #node{type=cylinder,id=ID,wids=[{WID,Vs}],parent=ParentID,
 		      color=Color,name=Name,
 		      ctm=Ctm,ltm=e3d_mat:identity(),
 		      params=Params,children=IDs},
@@ -605,8 +639,11 @@ update_tree_ctm_(Tree, N, Scope, Ctm, UList) ->
 	    {Tree1, Scope, [{N#node.id,Color,Ctm}|UList]}
     end.
 
-
-
+wid_children([ID|IDs], Tree) ->
+    N = maps:get(ID, Tree),
+    [I || {I,_Vs} <- N#node.wids] ++ wid_children(IDs, Tree);
+wid_children([], _Tree) ->
+    [].
 
 scale_ltm(undef) ->
     e3d_mat:scale({1.0, 1.0, 1.0});
@@ -644,7 +681,8 @@ rotate_ltm([Ax], undef)
 rotate_ltm(A, [Vx,Vy,Vz]) when
       is_number(A), is_number(Vx), is_number(Vy), is_number(Vz) ->
     e3d_mat:rotate(A, {float(Vx),float(Vy),float(Vz)}).
-   
+
+-ifdef(not_used).   
 set_node_color(N=#node{wid=WID}, Color) when WID =:= -1 ->
     N#node { color=Color };
 set_node_color(N=#node{wid=WID}, Color) ->
@@ -656,6 +694,7 @@ set_node_color_and_ctm(N=#node{wid=WID}, Color, Ctm) when WID =:= -1 ->
 set_node_color_and_ctm(N=#node{wid=WID,vs=Vs}, Color, Ctm) ->
     scad_wings:w_transform([{WID,Ctm,Vs,Color}]),
     N#node { color=Color, ctm=Ctm }.
+-endif.
 
 %% update list of wings objects and verties
 w_update(Tree, UList) ->
@@ -663,11 +702,10 @@ w_update(Tree, UList) ->
     WUL = lists:foldl(
 	    fun({ID,Color,Ctm}, UL) ->
 		    N = maps:get(ID, Tree),
-		    case N#node.wid of
-			-1 -> UL;
-			Wid ->
-			    [{Wid,Ctm,N#node.vs,Color}|UL]
-		    end
+		    lists:foldl(
+		      fun({WID,Vs}, UL1) ->
+			      [{WID,Ctm,Vs,Color}|UL1]
+		      end, UL, N#node.wids)
 	    end, [], UList),
     %% io:format("WUL=~p\n", [[Wid||{Wid,_,_,_}<- WUL]]),
     scad_wings:w_transform(WUL),

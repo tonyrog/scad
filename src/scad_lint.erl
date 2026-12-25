@@ -51,8 +51,12 @@ lint(Stmts) ->
 lint(Stmts, Opts) when is_list(Stmts), is_list(Opts) ->
     Filename = proplists:get_value(filename, Opts, "unknown"),
     Stmts1 = [{file,Filename}|Stmts]++[eof],
-    Stmt1 = input(Stmts1,[],[]) ++ get_defs(Opts),
-    stmt_list(Stmt1, #{}).
+    %% definitions (-D) first, so they are set before any use, and last,
+    %% so they win over the file's own assignment (the last one is used)
+    Defs = get_defs(Opts),
+    Stmt1 = Defs ++ input(Stmts1,[],[]) ++ Defs,
+    Defined = [Var || {assign,_,{id,_,Var},_} <- Defs],
+    stmt_list(Stmt1, #{defined => Defined}).
 
 %% fixme: sort stmt_list 
 %%    variables    - keep last assignments
@@ -128,8 +132,10 @@ filter_use([]) ->
     [].
 
 stmt_list(Stmts,St) when is_list(Stmts), is_map(St) ->
-    Bound = scad_eval:default_scope(),
-    case stmt_list_(Stmts,sets:new(),sets:new(),Bound,[],St) of
+    %% a variable set with -D (like $t) is not a constant here
+    Bound = maps:without(maps:get(defined, St, []),
+			 scad_eval:default_scope()),
+    case stmt_list_(Stmts,sets:new(),sets:new(),declare(Stmts,Bound),[],St) of
 	{Stmts1,_Use1,_Set1,_Bound1} ->
 	    {ok, Stmts1}
     end.
@@ -174,7 +180,8 @@ stmt(Stmt,Use,Set,Bound,St) ->
 	empty ->
 	    {empty,Use,Set,Bound};
 	{block,_Line,Stmts} ->
-	    {Stmts1,Use1,Set1,Bound1} = stmt_list_(Stmts,Use,Set,Bound,[],St),
+	    {Stmts1,Use1,Set1,Bound1} =
+		stmt_list_(Stmts,Use,Set,declare(Stmts,Bound),[],St),
 	    {{block,Stmts1},Use1,Set1,Bound1};
 	{module,_Line,{id,_,Name},Params,Stmt1} ->
 	    {Params1,Ps,Use1,Bound1,Map} = params(Params, Bound),
@@ -278,6 +285,31 @@ stmt(Stmt,Use,Set,Bound,St) ->
 	    {Then1,Use2,Set2,Bound2} = stmt(Then,Use1,Set,Bound,St),
 	    IF = {'if',Cond1,Then1},
 	    {IF, Use2, Set2, Bound2}
+    end.
+
+%% OpenSCAD functions and modules are visible in their whole block, also
+%% before the definition: declare them first so forward calls are kept
+%% (as calls by name, resolved when evaluated)
+declare([{module,_Ln,{id,_,Name},Params,_Stmt}|Stmts], Bound) ->
+    {Params1,_Ps,_Use,_Bound1,Map} = params(Params, Bound),
+    Mod = #mod{name=Name,use=[],params=Params1,map=Map,stmt=empty},
+    declare(Stmts, maybe_set(fun get_module/2, fun set_module/3,
+			     Name, Mod, Bound));
+declare([{function,_Ln,{id,_,Name},Params,_Expr}|Stmts], Bound) ->
+    {Params1,_Ps,_Use,_Bound1,Map} = params(Params, Bound),
+    Func = #func{name=Name,use=[],params=Params1,map=Map,expr=undef},
+    declare(Stmts, maybe_set(fun get_function/2, fun set_function/3,
+			     Name, Func, Bound));
+declare([_|Stmts], Bound) ->
+    declare(Stmts, Bound);
+declare([], Bound) ->
+    Bound.
+
+%% a builtin or an outer definition is replaced only by its own definition
+maybe_set(Get, Set, Name, Def, Bound) ->
+    case Get(Name, Bound) of
+	undefined -> Set(Name, Def, Bound);
+	_ -> Bound
     end.
 
 get_defs(Opts) ->

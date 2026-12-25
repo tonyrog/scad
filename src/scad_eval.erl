@@ -87,17 +87,30 @@ stmt_list(Stmts) ->
     lists:reverse(Objs).
 
 %% returns list of objects reverses!
+%% Functions and modules are visible in the whole block, also before
+%% their definition. They are defined first, and defined again after each
+%% assignment so they see the variables of the block.
 stmt_list_(Stmts, Scope) ->
-    stmt_list_(Stmts, Scope, []).
+    Defs = [S || S <- Stmts, is_record(S, mod) orelse is_record(S, func)],
+    stmt_list_(Stmts, Defs, define(Defs, Scope), []).
 
-stmt_list_([{file,Filename}|Stmts], Scope, Acc) ->
-    stmt_list_(Stmts, Scope#{filename=>Filename}, Acc);
-stmt_list_([Stmt|Stmts], Scope, Acc) ->
+stmt_list_([{file,Filename}|Stmts], Defs, Scope, Acc) ->
+    stmt_list_(Stmts, Defs, Scope#{filename=>Filename}, Acc);
+stmt_list_([Stmt={'=',_,_}|Stmts], Defs, Scope, Acc) ->
+    {true,Scope1} = stmt(Stmt, Scope),
+    stmt_list_(Stmts, Defs, define(Defs, Scope1), Acc);
+stmt_list_([Stmt|Stmts], Defs, Scope, Acc) ->
     {Obj,Scope1} = stmt(Stmt, Scope),
     ?dbg("eval: stmt:~p, obj=~p\n", [Stmt,Obj]),
-    stmt_list_(Stmts, Scope1, prepend(Obj, Acc));
-stmt_list_([], Scope, Acc) ->
+    stmt_list_(Stmts, Defs, Scope1, prepend(Obj, Acc));
+stmt_list_([], _Defs, Scope, Acc) ->
     {Acc, Scope}.
+
+define([Def|Defs], Scope) ->
+    {true, Scope1} = stmt(Def, Scope),
+    define(Defs, Scope1);
+define([], Scope) ->
+    Scope.
 
 prepend([Obj|Objs], Acc) -> prepend(Objs,[Obj|Acc]);
 prepend([], Acc) -> Acc;
@@ -808,7 +821,7 @@ builtin_functions() ->
       ?BIFx("acos", fun scad_eval:bif_acos/1),
       ?BIFx("asin", fun scad_eval:bif_asin/1),
       ?BIFx("atan", fun scad_eval:bif_atan/1),
-      ?BIF("atan2", ["y","x"], #{ "y"=>1, "x"=>2}, fun scal_eval:bif_atan/2),
+      ?BIF("atan2", ["y","x"], #{ "y"=>1, "x"=>2}, fun scad_eval:bif_atan2/1),
       ?BIFx("abs", fun scad_eval:bif_abs/1),
       ?BIFx("ceil", fun scad_eval:bif_ceil/1),
       ?BIF("concat",?vararg, fun scad_eval:bif_concat/1),

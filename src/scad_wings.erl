@@ -13,16 +13,10 @@
 
 -export([menu/2,command/2]).  %% plugin api
 
--export([demo/0]).
--export([demo_difference/0]).
--export([demo_union/0]).
--export([demo_car/0]).
-
 -export([object_id_list/0]).
 -export([get_object/1]).
-
-%% objects
--export([render/1, render/2]).
+-export([delete_object/1, delete_objects/1]).
+-export([get_vp/1]).
 
 %% 
 -export([clear/0]). %% clear the current model
@@ -37,20 +31,16 @@
 	 deselect_object/1,
 	 selected_ids/0]).
 
-%% internal tests
--export([r_cube/3, r_cylinder/3, r_sphere/3]).
--export([r_rotate/3, r_scale/3, r_translate/3, r_color/3]).
--export([r_union/2, r_intersection/2, r_difference/2]).
-%% internal api
--export([r_cube_/3, r_cylinder_/3, r_sphere_/3]).
-
-%% demo import
--include("scad_api.hrl").
-
+-export([cube/3, cylinder/3, sphere/3]).
+-export([difference/2, intersection/2, union/2]).
+-export([color/3]).
 %%low-level
--export([w_transform/2]).
 -export([w_color/2]).
+-export([w_transform/2]).
 -export([fragments/4]).
+
+%% debug
+-export([vp_fill/1, vs_to_binary/1]).
 
 %% -define(dbg(F,A), io:format(F,A)).
 -define(dbg(F,A), ok).
@@ -63,88 +53,6 @@ wings_pid() -> wings.
 %% wings_pid() -> {wings, wings@localhost}.
 ping(wings) -> pong;
 ping(Node) when is_tuple(Node) -> net_adm:ping(Node).
-
-demo() ->
-    start_wings(),
-    clear(),
-    Tree = color(?RED,
-		  [cube([1.0,1.0,1.0],[{center,true}]),
-		   sphere(2.0),
-		   cube([3.0,3.0,3.0],[{center,true}])]),
-    render(Tree).
-
-demo2() ->
-    start_wings(),
-    clear(),
-    %% mRotate(45.0, [0.0,0.0,1.0],
-    MeshColor = fun(X,Y) ->
-			case (abs(X div 2)+abs(Y div 2)) rem 4 of
-			    0 -> ?RED;
-			    1 -> ?GREEN;
-			    2 -> ?BLUE;
-			    3 -> ?YELLOW
-			end
-		end,
-    Tree = [ translate([X,Y,0.0],
-		       [color(MeshColor(X,Y),
-			      [sphere(1.0)])])
-	     || X <- lists:seq(-10,10,2), Y <- lists:seq(-10,10,2)],
-    All = lists:flatten(render(Tree)),
-    TRef = erlang:start_timer(60000, self(), done),
-    demo2_loop(5, All, All, TRef).
-
-demo2_loop(Degree, [], All0, TRef) ->
-    demo2_loop(Degree, All0, All0, TRef);
-demo2_loop(Degree, All, All0, TRef) ->
-    w_transform(e3d_mat:rotate(Degree, {0.0,0.0,1.0}), All),
-    receive
-	{timeout, TRef, done} ->
-	    ok
-    after 50 ->
-	    demo2_loop(Degree, tl(All), All0, TRef)
-    end.
-
-demo_car() ->
-    start_wings(),
-    clear(),
-    Tree = car:car(),
-    render(Tree).    
-
-demo_difference() ->
-    start_wings(),
-    clear(),
-    Tree = color(?RED,
-		  [difference([cube([1.0,1.0,3.2],[{center,true}]),
-			       sphere(2.0)])]),
-    render(Tree).
-
-
-demo_union() ->
-    start_wings(),
-    clear(),
-    Tree = union(
-	     [
-	      cylinder(4.0,1.0,[{center,true},{'$fn',100}]),
-	      rotate(90,[1.0,0.0,0.0],
-		     [cylinder(4.0,0.9,[{center,true},{'$fn',100}])])
-	      ]),
-    render(Tree).
-
-demo_bool() ->
-    start_wings(),
-    clear(),
-    Tree = 
-	[
-	 translate([15.0,15.0,0.0], 
-		   union([cube(6, [{center,true}]), sphere(8)])),
-	 translate([15.0,-15.0,0.0], 
-		   intersection([cube(6,[{center,true}]), sphere(8)])),
-	 translate([-15.0,15.0,0.0], 
-		   difference([cube(6,[{center,true}]), sphere(8)])),
-	 translate([-15.0,-15.0,0.0], 
-		   difference([sphere(8),cube(6,[{center,true}])]))
-	],
-    render(Tree).
 
 
 start_wings() ->
@@ -197,6 +105,11 @@ objects() ->
 
 
 get_object(Id) when is_integer(Id) -> plugin_call({get_object,[Id]}).
+delete_object(Id) when is_integer(Id) -> plugin_call({delete_object,[Id]}).
+delete_objects([]) -> ok;
+delete_objects(Ids=[Id|_]) when is_integer(Id) ->
+    plugin_call({delete_objects,[Ids]}).
+get_vp(Id) when is_integer(Id) -> plugin_call({get_vp,[Id]}).
 object_id_list() -> plugin_call({object_id_list,[]}).
 
 selection_clear() ->
@@ -304,104 +217,70 @@ verbose(F,A) ->
 	Flag -> Flag
     end andalso io:format(F,A).
 
-render(Objs) ->
-    render(Objs, #{}).
 
-render([Obj|Objs], Scope) -> 
-    lists:flatten([render(Obj, Scope) | render(Objs, Scope)]);
-render([], _Scope) -> [];
-render(#object{type=Type, params=Params, children=Children}, Scope) ->
-    case Type of
-	scope -> 
-	    Scope1 = maps:merge(Scope, maps:from_list(Params)),
-	    render(Children, Scope1);
-	cube -> r_cube(Params, Children, Scope);
-	cylinder -> r_cylinder(Params, Children, Scope);
-	sphere -> r_sphere(Params, Children, Scope);
-	intersection -> r_intersection(Children, Scope);
-	difference -> r_difference(Children, Scope);
-	union -> r_union(Children, Scope);
-	rotate -> r_rotate(Params, Children, Scope);
-	scale -> r_scale(Params, Children, Scope);
-	translate -> r_translate(Params, Children, Scope);
-	color -> r_color(Params, Children, Scope)
+union([], _Scope) -> [];
+union(Objs=[_], _Scope) -> Objs;
+union(Objs, Scope) -> union_(Objs, [], Scope).
+
+union_([A|As], Acc, Scope) ->
+    {B,Bs} = union1_(A,As,[],false,Scope),
+    union_(Bs,[B|Acc],Scope);
+union_([], Acc, _Scope) ->
+    Acc.
+
+%% check A agains all other objects
+union1_(A,[B|Bs],Acc,Merge,Scope) ->
+    case plugin_call({union,[A,B]}) of
+	[_,_] -> %% disjunct union
+	    union1_(A,Bs,[B|Acc],Merge,Scope);
+	[C] -> %% union
+	    union1_(C,Bs,Acc,true,Scope)
+    end;
+union1_(A,[],Acc,true,Scope) ->
+    %%  merge where found, try merge with acc again
+    union1_(A, Acc, [], false, Scope);
+union1_(A,[],Acc,false,_Scope) ->
+    {A,Acc}.
+
+
+intersection([], _Scope) -> [];
+intersection([A], _Scope) -> [A];
+intersection(Objs0=[A,B|Objs], Scope) ->
+    case plugin_call({intersection,[A,B]}) of
+	[_,_] -> %% no intersection (remove all?)
+	    delete_objects(Objs0),
+	    [];
+	[C] -> %% intersection
+	    intersection([C|Objs], Scope)
     end.
 
-children(Child, Scope) when is_record(Child, object) -> 
-    render([Child], Scope);
-children(Children, Scope) when is_list(Children) ->
-    render(Children, Scope).
+difference(Objs, Scope) ->
+    GLWin = wings_exec(fun() -> get(gl_canvas) end),
+    difference_(Objs, GLWin, Scope).
 
-r_rotate(Params, Children, Scope) ->
-    r_rotate_(Params, children(Children, Scope), Scope).
-
-r_rotate_(Params, Objs, _Scope) ->
-    V = case proplists:get_value(v, Params) of
-	    undefined -> {1.0, 0.0, 0.0};
-	    [X,Y,Z] -> {X,Y,Z}
-	end,
-    Matrix = case proplists:get_value(a, Params) of
-		 undefined ->
-		     e3d_mat:rotate_from_euler_rad(V);
-		 A ->
-		     e3d_mat:rotate(A, V)
-	     end,
-    w_transform(Matrix, Objs).
-
-r_scale(Params, Children, Scope) ->
-    r_scale_(Params, children(Children, Scope), Scope).
-
-r_scale_(Params, Objs, _Scope) ->
-    V = case proplists:get_value(v, Params) of
-	    undefined -> {1.0, 1.0, 1.0};
-	    [X,Y,Z] -> {X,Y,Z}
-	end,
-    Matrix = e3d_mat:scale(V),
-    w_transform(Matrix, Objs).
-
-r_translate(Params, Children, Scope) ->
-    r_translate_(Params, children(Children, Scope), Scope).
-
-r_translate_(Params, Objs, _Scope) ->
-    Vec = case proplists:get_value(v, Params) of
-	      undefined -> {0.0,0.0,0.0};
-	      [X,Y,Z] -> {X,Y,Z}
-	  end,
-    Matrix = e3d_mat:translate(Vec),
-    w_transform(Matrix, Objs).
-
-
-r_union(Children,Scope) ->
-    r_union_(children(Children, Scope),Scope).
-r_union_([A],_Scope) ->
-    [A];
-r_union_([A,B|Objs],Scope) ->
-    C = plugin_call({union,[A,B]}),
-    r_union_([C|Objs],Scope).
-
-r_intersection(Children, Scope) ->
-    r_intersection_(children(Children, Scope), Scope).
-r_intersection_([A], _Scope) ->
-    [A];
-r_intersection_([A,B|Objs], Scope) ->
-    C = plugin_call({intersection,[A,B]}),
-    r_intersection_([C|Objs], Scope).
-
-r_difference(Children, Scope) ->
-    Win = wings_exec(fun() -> get(gl_canvas) end),
-    io:format("Win = ~p\n", [Win]),
-    r_difference_(children(Children, Scope), Win, Scope).
-r_difference_([A], _Win, _Scope) -> 
+difference_([], _Win, _Scope) -> 
+    [];
+difference_([A], _Win, _Scope) -> 
     io:format("difference: return = ~p~n",[A]),
     [A];
-r_difference_([A,B|Objs],Win,Scope) ->
+difference_([A,B|Objs],Win,Scope) ->
     io:format("difference: ~p - ~p~n",[A,B]),
     _Ref = plugin_cast({difference,[A]}),
     Cmd = {select, {by, {id, {"dummy prompt", [{B,gb_sets:singleton(0)}]}}}},
     action_cast(Cmd),
     execute_on_r(Win),
-    continue(100),
-    r_difference_([A|Objs],Win,Scope).
+    %% timer:sleep(100), %% needed?
+    C = wings_exec(fun(St) ->
+			   {Cr,_St1} = bool_result(St, A, B),
+			   Cr
+		   end),
+    case C of
+	[_,_] -> %% non overlapping objects
+	    [B|difference_([A|Objs],Win,Scope)];
+	[C1] -> %% overlapping objects
+	    difference_([C1|Objs],Win,Scope)
+    end.
+	
 
 continue(Time) ->
     timer:sleep(Time),
@@ -421,11 +300,7 @@ execute_on_r(Win) ->
     Event = #wx{obj=Win,event=MouseEvent},
     wings_pid() ! Event.
 
-
-
-r_color(Params, Children, Scope) ->
-    r_color_(Params, children(Children, Scope), Scope).
-r_color_(Params, Objs, _Scope) ->
+color(Params, Objs, _Scope) ->
     Alpha = proplists:get_value(alpha, Params, undef),
     Color = case proplists:get_value(c, Params) of
 		[R,G,B] when Alpha =:= undef -> {R,G,B};
@@ -435,11 +310,7 @@ r_color_(Params, Objs, _Scope) ->
 	    end,
     w_color(Color, Objs).
 
-r_cube(Params, Children, Scope) ->
-    {ID,_Vs} = r_cube_(Params, children(Children,Scope), Scope),
-    ID.
-
-r_cube_(Params, _Objs, Scope) ->
+cube(Params, _Objs, Scope) ->
     [X,Y,Z] = case proplists:get_value(size, Params) of
 		  undefined -> [1.0,1.0,1.0];
 		  Vec -> Vec
@@ -459,12 +330,8 @@ r_cube_(Params, _Objs, Scope) ->
     Color  = maps:get(color,Scope, ?GOLD),
     plugin_call({cube,[Ctm,Color,OptList]}).
 
-%% ["h","r","r1","r2","center","d","d1","d2"],
-r_cylinder(Params, Children, Scope) ->
-    {ID,_Vs} = r_cylinder_(Params, children(Children, Scope), Scope),
-    ID.
 
-r_cylinder_(Params, _Objs, Scope) ->
+cylinder(Params, _Objs, Scope) ->
     H = proplists:get_value(h, Params, 1.0),
     D = proplists:get_value(d, Params, undef),
     D1 = proplists:get_value(d1, Params, undef),
@@ -504,11 +371,7 @@ r_cylinder_(Params, _Objs, Scope) ->
     Color  = maps:get(color,Scope, ?GOLD),
     plugin_call({cylinder,[Ctm,Color,OptList]}).
 
-r_sphere(Params, Children, Scope) ->
-    {ID,_Vs} = r_sphere_(Params, children(Children, Scope), Scope),
-    ID.
-
-r_sphere_(Params, _Objs, Scope) ->
+sphere(Params, _Objs, Scope) ->
     R = case proplists:get_value(d, Params) of
 	    undefined ->
 		case proplists:get_value(r, Params) of
@@ -563,12 +426,14 @@ init_commands() ->
 external_call(Call) ->
     Ref = make_ref(),   %% fixme: handle wings crash? monitor
     XCall = {call,Call,{self(),Ref}},
-    wings_pid() ! {external, fun(St) -> command(XCall, St) end},
+    external_fun(fun(St) -> command(XCall, St) end),
     receive
 	{Ref,{exception,Error}} -> error(Error);
 	{Ref,Result} -> Result
     end.
 
+external_fun(Cmd) when is_function(Cmd, 1) ->
+    wings_pid() ! {external, Cmd}.
 
 wings_action(Cmd, Sync) ->
     action_cast(Cmd),
@@ -583,11 +448,24 @@ action_cast(Cast) ->
 
 wings_exec(Fun) ->
     wings_exec(Fun,2000).
-wings_exec(Fun,Timeout) when is_function(Fun) ->
+wings_exec(Fun,Timeout) when is_function(Fun,0) ->
     Caller = self(),
     Ref = make_ref(),
     Do = fun(_St) ->
                  Reply = Fun(),
+                 Caller ! {Ref, Reply},
+                 keep
+         end,
+    wings_pid() ! {external, Do},
+    receive
+	{Ref, Reply} -> Reply
+    after Timeout -> timeout
+    end;
+wings_exec(Fun,Timeout) when is_function(Fun,1) ->
+    Caller = self(),
+    Ref = make_ref(),
+    Do = fun(St) ->
+                 Reply = Fun(St),
                  Caller ! {Ref, Reply},
                  keep
          end,
@@ -624,6 +502,7 @@ wait_reply_(Ref, Timout) ->
 %% FIXME: this is a hack to get the wings shapes and we defs
 -include("mini_wings.hrl").
 
+-ifdef(not_used).
 shapes(St) ->
     St#st.shapes.
 %% element(2, St).
@@ -634,6 +513,34 @@ get_latest_id_(St) ->
 	0 -> {0,nil};
 	_ -> gb_trees:largest(Shapes)
     end.
+-endif.
+%% return the (ONE!) newly create id
+we_id(St1, St0) ->
+    %% We#we.id.
+    %% a bit heavy but it works, maybe wings_obj:new should return the id?
+    [A] = wings_sel:unselected_ids(wings_sel:clear(St1)) --
+	wings_sel:unselected_ids(wings_sel:clear(St0)),
+    A.
+
+%% get vertex list as binary
+we_vp(We) ->
+    Vp0 = We#we.vp,
+    Vpt = array:sparse_to_orddict(Vp0),
+    %% add {0.0,0.0,0.0} if items are not present
+    %% then build a binary 
+    Vs = vp_fill(Vpt),
+    vs_to_binary(Vs).
+
+vp_fill(Vpt) ->
+    Z = {0.0,0.0,0.0},
+    vp_fill_(Vpt,0,Z).
+
+vp_fill_([{I,V}|Vpt],I,Z) ->
+    [V|vp_fill_(Vpt,I+1,Z)];
+vp_fill_(Vpt0=[{J,_V}|_Vpt],I,Z) when I<J ->
+    [Z|vp_fill_(Vpt0,I+1,Z)];
+vp_fill_([],_I,_Z) -> [].
+
 
 external_sync() ->
     external_sync(5000).
@@ -670,6 +577,39 @@ command_({call,{get_object,[Id]},From}, St) ->
 	    reply(From, {exception,{error, {no_object, Id}}})
     end,
     keep;
+command_({call,{delete_object,[Id]},From}, St) ->
+    try wings_obj:delete(Id, St) of
+	St1 -> St1
+    catch
+	error:_ ->
+	    reply(From, {exception,{error, {no_object, Id}}}),
+	    keep
+    end;
+command_({call,{delete_objects,[Ids]},From}, St) ->
+    try lists:foldl(
+	  fun(Id, St1) ->
+		  wings_obj:delete(Id, St1)
+	  end, St, Ids) of
+	St2 -> St2
+    catch
+	error:_ ->
+	    reply(From, {exception,{error, {exist_bad_object,Ids}}}),
+	    keep
+    end;
+command_({call,{get_vp,[Id]},From}, St) ->
+    try wings_obj:with_we(
+	  fun(We) ->
+		  VsBin = we_vp(We),
+		  reply(From, VsBin)
+	  end, Id, St) of
+	_ ->
+	    ok
+    catch
+	error:Reason:Stack ->
+	    io:format("crash: ~p\n~p\n", [Reason,Stack]),
+	    reply(From, {exception,{error, {no_object, Id}}})
+    end,
+    keep;
 command_({call,{object_id_list,[]},From}, St) ->
     St1 = wings_sel:clear(St), %% trick to get all object ids.
     IDs = wings_sel:unselected_ids(St1), 
@@ -702,7 +642,7 @@ command_({call,{cube,[Ctm,Color,Arg]},From}, St) ->
 	    ?dbg("new_shape: ~p ~p ~p\n", [Name,Fs,Vs]),
 	    We = build(Fs, Vs, Ctm, Color),
 	    St1 = wings_obj:new(Name, We, St),
-	    {ID,_} = get_latest_id_(St1),
+	    ID = we_id(St1, St),
 	    reply(From, {ID,vs_to_binary(Vs)}),
 	    St1
     catch
@@ -717,7 +657,7 @@ command_({call,{cylinder,[Ctm,Color,Arg]},From}, St) ->
 	    ?dbg("new_shape: ~p ~p ~p\n", [Name,Fs,Vs]),
 	    We = build(Fs, Vs, Ctm, Color),
 	    St1 = wings_obj:new(Name, We, St),
-	    {ID,_} = get_latest_id_(St1),
+	    ID = we_id(St1, St),
 	    reply(From, {ID,vs_to_binary(Vs)}),
 	    St1
     catch
@@ -732,7 +672,7 @@ command_({call,{sphere,[Ctm,Color,Arg]},From}, St) ->
 	    ?dbg("new_shape: ~p ~p ~p\n", [Name,Fs,Vs]),
 	    We = build(Fs, Vs, Ctm, Color),
 	    St1 = wings_obj:new(Name, We, St),
-	    {ID,_} = get_latest_id_(St1),
+	    ID = we_id(St1, St),
 	    reply(From, {ID,vs_to_binary(Vs)}),
 	    St1
     catch
@@ -810,21 +750,32 @@ command_(_, _St) ->
 vs_to_binary(Vs) ->
     << <<X:32/float,Y:32/float,Z:32/float>> || {X,Y,Z} <- Vs >>.
 
-
-bool_command(Bool,Cmd,Objs,From,St) ->
-    Sel = [{ID,gb_sets:singleton(0)} || ID <- Objs], %% select all objs
-    St1 = wings_sel:set(body, Sel, St),              %% assign it
+bool_command(Bool,Cmd,Objs=[A,B],From,St) ->
+    Sel = [{A,gb_sets:singleton(0)},{B,gb_sets:singleton(0)}],
+    St1 = wings_sel:set(body, Sel, St),  %% select objects
     try wings_body:command({bool, Bool}, St1) of
 	{save_state, St2} ->
-	    {ID,_} = get_latest_id_(St2),
-	    reply(From, ID),
-	    St2
+	    {C, St3} = bool_result(St2, A, B),
+	    reply(From, C),
+	    St3
     catch
 	error:_ ->
 	    reply(From, {exception,{badarg,{Cmd,Objs}}}),
 	    keep
     end.
 
+bool_result(St, A, B) ->
+    St1 = wings_sel:clear(St),
+    Ids = wings_sel:unselected_ids(St1),    
+    Ax = lists:member(A, Ids),
+    Bx = lists:member(B, Ids),
+    C = if Ax, Bx -> [A, B];
+	   Ax -> [A];
+	   Bx -> [B];
+	   true -> []
+	end,
+    {C, St1}.
+	     
 %%
 %% build
 %%
@@ -859,7 +810,8 @@ transform_vs_1(We, Ctm, VsBin) ->
     Vtab = array:sparse_foldl(
 	     fun(V,_Pos,A) ->
 		     %% io:format("V = ~p\n,", [V]),
-		     <<_:(12*V)/binary,
+		     %% unit:Size, Size is enough for 4*64 if needed
+		     <<_:V/binary-unit:96,  %% 96=3*32
 		       X:32/float,Y:32/float,Z:32/float,_/binary>> = VsBin,
 		     Pos = {X,Y,Z},
 		     [{V,e3d_mat:mul_point(Ctm, Pos)}|A]
