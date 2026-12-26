@@ -312,6 +312,12 @@ maybe_set(Get, Set, Name, Def, Bound) ->
 	_ -> Bound
     end.
 
+%% a value known here (no variable or call in it)
+const(X) when is_number(X); is_binary(X); is_boolean(X); X =:= undef -> true;
+const(Xs) when is_list(Xs) -> lists:all(fun const/1, Xs);
+const({range,{S,I,E}}) -> const(S) andalso const(I) andalso const(E);
+const(_) -> false.
+
 get_defs(Opts) ->
     get_defs(Opts, []).
 get_defs([{d,Var,Value}|Opts], Defs) ->
@@ -429,12 +435,16 @@ expr_({op,_Ln,call,Call,Args},Use,Bound) ->
 		#func{name=anonymous} ->
 		    {{op,call,Call,Args2++Dyn},Use2};
 		#func{name=Name} ->
-		    {{op,call,{var,Name},Args2++Dyn},Use2}
+		    {{op,call,{var,Name},Args2++Dyn},Use2};
+		undef ->  %% not known here: by name, undef when evaluated
+		    Call2 = case Call of {id,_,N} -> {var,N}; _ -> Call end,
+		    {{op,call,Call2,Args1},Use2}
 	    end
     end;
 expr_({op,_Ln,Op,Arg1},Use,Bound) -> 
     {A1,Use1} = expr_(Arg1,Use,Bound),
-    try case Op of
+    try case const(A1) andalso Op of
+	    false -> error(not_const);
 	    '+' -> A1;
 	    '-' -> scad_eval:negate(A1);
 	    '!' -> not scad_eval:bool(A1);
@@ -474,7 +484,10 @@ expr_({op,_Ln,index,Arg1,[Arg2]},Use,Bound) ->
 expr_({op,_Ln,Op,Arg1,Arg2},Use,Bound) ->
     {A1,Use1} = expr_(Arg1,Use,Bound),
     {A2,Use2} = expr_(Arg2,Use1,Bound),
-    try case Op of
+    %% folded only when both are constants: the operators give undef for
+    %% values they do not take, an expression is not such a value
+    try case const(A1) andalso const(A2) andalso Op of
+	    false -> error(not_const);
 	    '+' -> scad_eval:add(A1,A2);
 	    '-' -> scad_eval:subtract(A1,A2);
 	    '*' -> scad_eval:multiply(A1, A2);
@@ -531,14 +544,16 @@ vector([], Use, _Bound) ->
 vector_element(Element,Use,Bound) ->
     case Element of
 	{lc_for,_Ln,Args,Element1} ->
-	    {Args1,Use1,Bound1} = let_args(Args,Use,Bound),
+	    %% the loop variables are not constants in the body (as for/stmt)
+	    {Args1,Use1} = arg_list(Args,Use,Bound),
 	    Vs = args(Args1),
-	    {Element2, Use2} = vector_element(Element1,sets:new(),Bound1),
+	    {Element2, Use2} = vector_element(Element1,sets:new(),
+					      maps:without(Vs, Bound)),
 	    Scope = sets:subtract(Use2, arg_set(Vs)),
 	    {{lc_for,Args1,Element2}, sets:union(Use1, Scope)};
 
 	{lc_let,_Ln,Args,Element1} ->
-	    {Args1,Bound1,Use1} = let_args(Args,Use,Bound),
+	    {Args1,Use1,Bound1} = let_args(Args,Use,Bound),
 	    Vs = args(Args1),
 	    {Element2, Use2} = vector_element(Element1,sets:new(),Bound1),
 	    Scope = sets:subtract(Use2, arg_set(Vs)),
@@ -628,6 +643,8 @@ args_to_vec_([{'=',Var,Expr}|Args], I, Map, Tuple, Dyn) when ?is_var(Var) ->
 	J  ->
 	    args_to_vec_(Args, I, Map, setelement(J, Tuple, Expr), Dyn)
     end;
+args_to_vec_([_Expr|Args], I, Map, Tuple, Dyn) when I > tuple_size(Tuple) ->
+    args_to_vec_(Args, I+1, Map, Tuple, Dyn);  %% more than the parameters
 args_to_vec_([Expr|Args], I, Map, Tuple, Dyn) ->
     args_to_vec_(Args, I+1, Map, setelement(I, Tuple, Expr), Dyn);
 args_to_vec_([], _I, _Map, Tuple, Dyn) ->

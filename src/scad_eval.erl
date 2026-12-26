@@ -20,8 +20,8 @@
 	 reminder/2, dot_/2, norm/1, cross/2,
 	 lookup/2, matmul_/2, transpose/1]).
 
--export([bim_union/3, bim_difference/3, bim_intersection/3]).
--export([bim_echo/3, bim_children/3]).
+-export([bim_union/3, bim_difference/3, bim_intersection/3, bim_hull/3]).
+-export([bim_echo/3, bim_assert/3, bim_children/3]).
 -export([bim_translate/3, bim_rotate/3, bim_scale/3]).
 -export([bim_color/3]).
 -export([bim_cylinder/3, bim_sphere/3, bim_cube/3]).
@@ -90,7 +90,11 @@ stmt_list(Stmts) ->
 %% Functions and modules are visible in the whole block, also before
 %% their definition. They are defined first, and defined again after each
 %% assignment so they see the variables of the block.
-stmt_list_(Stmts, Scope) ->
+%% As in OpenSCAD the assignments of a block are done before its
+%% objects (a module body may use a variable it sets further down).
+stmt_list_(Stmts0, Scope) ->
+    {Assigns, Rest} = lists:partition(fun({'=',_,_}) -> true; (_) -> false end, Stmts0),
+    Stmts = Assigns ++ Rest,
     Defs = [S || S <- Stmts, is_record(S, mod) orelse is_record(S, func)],
     stmt_list_(Stmts, Defs, define(Defs, Scope), []).
 
@@ -200,7 +204,7 @@ for([{'=',Var,Range}|Args], Stmts, Scope) ->
 				  {append(Obj,Acc),Sc}
 			  end, {[],Scope});
 	Vec when is_list(Vec) ->
-	    lists:foldl(fun(Val, {Sa,Acc}) ->
+	    lists:foldl(fun(Val, {Acc,Sa}) ->
 				Sb = set(Var, Val, Sa),
 				{Obj,Sc} = for(Args, Stmts, Sb),
 				{append(Obj,Acc),Sc}
@@ -243,7 +247,7 @@ expr__(#func{use=Bind,params=Params,expr=Expr}, Scope) ->
 	    expr(Expr, FScope2)
     end;
 expr__({'echo',Args,Expr}, Scope) ->
-    As = [expr_(A, Scope) || A <- Args],
+    As = args(Args, Scope),  %% name = value as in echo()
     echo(As),
     expr_(Expr, Scope);
 expr__({'assert',Line,Args,Expr}, Scope) ->
@@ -259,7 +263,7 @@ expr__({op,call,Call,Args},Scope) ->
 	    Args1 = args(Args, Scope),
 	    Args2 = args_to_vec(Args1, Map, params_to_tuple(Params, Args1)),
 	    Fun(Args2,Scope);
-	true ->
+	_ ->
 	    ?dbg("~p is not a function~n", [Call]),
 	    undef
     end;
@@ -357,17 +361,15 @@ vector([], _Scope) ->
 vector_element(Element, Scope) ->
     case Element of
 	{lc_for,Args,Element1} ->
-	    case args(Args, Scope) of %% Fixme: multiple Args...
-		[{Var,Range}|_] ->
-		    lc_for(Var, Range, Element1, Scope)
-	    end;
+	    lc_for(Args, Element1, Scope);
 
 	{lc_let,Args,Element1} ->
 	    Scope1 = let_args(Args, Scope),
 	    vector_element(Element1, Scope1);
 
-	{lc_each, Element1} ->
-	    vector_element(Element1, Scope);
+	{lc_each, Element1} ->  %% the elements of each value
+	    lists:append([if is_list(V) -> V; true -> [V] end
+			  || V <- vector_element(Element1, Scope)]);
 
 	{lc_forc,Init,Cond,Update,Element1} ->
 	    Scope1 = let_args(Init, Scope),
@@ -399,24 +401,23 @@ lc_forc(Cond, Update, Element, Scope) ->
 	    []
     end.
 
-lc_for(Var, Range, Expr, Scope) ->
-    case Range of
+%% [for (a = A, b = B) E]: every a, for each every b (b may use a)
+lc_for([{'=',Var,RangeExpr}|Args], Element, Scope) ->
+    Each = fun(Val) -> lc_for(Args, Element, set(Var, Val, Scope)) end,
+    case expr(RangeExpr, Scope) of
 	{range,{Start,Inc,End}} ->
-	    Rs =
-		fold_sequence(Start, End, Inc,
-			      fun(Val,Acc) ->
-				      Scope1 = set(Var,Val, Scope),
-				      [expr(Expr, Scope1)|Acc]
-			      end, []),
-	    lists:reverse(Rs);
+	    lists:append(lists:reverse(
+			   fold_sequence(Start, End, Inc,
+					 fun(Val, Acc) -> [Each(Val)|Acc] end, [])));
 	Vec when is_list(Vec) ->
-	    Rs =
-		lists:foldl(fun(Val,Acc) ->
-				    Scope1 = set(Var,Val, Scope),
-				    [expr(Expr, Scope1)|Acc]
-			    end, []),
-	    lists:reverse(Rs)
-    end.
+	    lists:append([Each(Val) || Val <- Vec]);
+	Bin when is_binary(Bin) ->  %% a string: its characters
+	    lists:append([Each(<<C/utf8>>) || <<C/utf8>> <= Bin]);
+	_ ->
+	    []
+    end;
+lc_for([], Element, Scope) ->
+    vector_element(Element, Scope).
 
 
 
@@ -462,8 +463,12 @@ params_to_tuple_([], Acc) ->
 args_to_vec(Args, Map, Tuple) ->
     args_to_vec(Args, 1, Map, Tuple).
 args_to_vec([{'=',Var,Expr}|Args], I, Map, Tuple) when ?is_var(Var) ->
-    J = maps:get(Var, Map),
-    args_to_vec(Args, I, Map, setelement(J, Tuple, Expr));
+    case maps:get(Var, Map, undefined) of
+	undefined -> args_to_vec(Args, I, Map, Tuple);  %% not a parameter
+	J -> args_to_vec(Args, I, Map, setelement(J, Tuple, Expr))
+    end;
+args_to_vec([_Expr|Args], I, Map, Tuple) when I > tuple_size(Tuple) ->
+    args_to_vec(Args, I+1, Map, Tuple);  %% more than the parameters
 args_to_vec([Expr|Args], I, Map, Tuple) ->
     args_to_vec(Args, I+1, Map, setelement(I, Tuple, Expr));
 args_to_vec([], _I, _Map, Tuple) ->
@@ -541,7 +546,10 @@ format_value(Fun) when is_function(Fun) ->
 format_value(Vec) when is_list(Vec) -> %% vector
     ["[",lists:join(",", [format_value(V) || V <- Vec]), "]"];
 format_value({range,{S,I,E}}) -> 
-    ["[",format_value(S),":",format_value(I),":",format_value(E),"]"].
+    ["[",format_value(S),":",format_value(I),":",format_value(E),"]"];
+format_value({_Params,_Map,Fun}) when is_function(Fun) -> "#function";
+format_value(#func{}) -> "#function";
+format_value(Other) -> io_lib:format("~p", [Other]).
 
 assert([Cond],[Expr|_],Line,Scope) ->
     if not Cond ->
@@ -650,8 +658,20 @@ arg_list(Rest, [], _Scope) ->
     [{rest,Rest}].
 -endif.
 
-index(Vec,Ind) when is_list(Vec), is_integer(Ind) ->
-    lists:nth(Ind+1, Vec).
+%% v[i]: i rounded down; outside the vector (or not a vector) undef; a
+%% string gives its character
+index(Vec,Ind) when is_list(Vec), is_number(Ind) ->
+    I = floor(Ind),
+    if I >= 0, I < length(Vec) -> lists:nth(I+1, Vec);
+       true -> undef
+    end;
+index(Str,Ind) when is_binary(Str), is_number(Ind) ->
+    I = floor(Ind),
+    case unicode:characters_to_list(Str) of
+	Cs when is_list(Cs), I >= 0, I < length(Cs) -> <<(lists:nth(I+1, Cs))/utf8>>;
+	_ -> undef
+    end;
+index(_, _) -> undef.
 
 -spec rad2deg(number()) -> number().
 rad2deg(Rad) ->
@@ -680,18 +700,21 @@ lte(A, B) -> A =< B.
 add(A,B) when is_number(A), is_number(B) -> A + B;
 add([A|As],[B|Bs]) -> [add(A,B)|add(As,Bs)];
 add([], _) -> [];
-add(_, []) -> [].
+add(_, []) -> [];
+add(_, _) -> undef.
 
 -spec subtract(number()|vector(), number()|vector()) -> number()|vector().
 subtract(A,B) when is_number(A), is_number(B) -> A - B;
 subtract([A|As],[B|Bs]) -> [subtract(A,B)|subtract(As,Bs)];
 subtract([], _) -> [];
-subtract(_, []) -> [].
+subtract(_, []) -> [];
+subtract(_, _) -> undef.  %% undef, a number and a vector
 
 -spec negate(number()|vector()) -> number()|vector().
 negate(A) when is_number(A) -> -A;
 negate([A|As]) -> [negate(A)|negate(As)];
-negate([]) -> [].
+negate([]) -> [];
+negate(_) -> undef.
 
 multiply(A,B) when is_number(A), is_number(B) -> A * B;
 multiply(A,Bs) when is_number(A), is_list(Bs) -> scale_(A, Bs);
@@ -710,20 +733,19 @@ multiply(As,Bs) when is_list(As), is_list(hd(As)),
 		     is_list(Bs), is_list(hd(Bs)) ->
     matmul_(As, transpose(Bs)).
 
-reminder(A,B) when is_integer(A), is_integer(B), B > 0 ->
-    if A rem B  =:= 0 -> A div B;
-       true -> A / B
-    end;
-reminder(A,B) when is_number(A), is_number(B) -> 
-    math:fmod(A,B).
+%% % is fmod (the sign of A), x % 0 is undef (nan in OpenSCAD)
+reminder(A,B) when is_integer(A), is_integer(B), B =/= 0 -> A rem B;
+reminder(A,B) when is_number(A), is_number(B), B /= 0 -> math:fmod(A,B);
+reminder(_,_) -> undef.
 
-divide(A,B) when is_integer(A), is_integer(B), B > 0 ->
+divide(A,B) when is_integer(A), is_integer(B), B =/= 0 ->
     if A rem B  =:= 0 -> A div B;
        true -> A / B
     end;
-divide(A,B) when is_number(A), is_number(B) -> A / B;
+divide(A,B) when is_number(A), is_number(B), B /= 0 -> A / B;
 divide(A,Bs) when is_number(A), is_list(Bs) -> iscale_(A, Bs);
-divide(As,B) when is_list(As), is_number(B) -> scale_(1/B, As).
+divide(As,B) when is_list(As), is_number(B), B /= 0 -> scale_(1/B, As);
+divide(_,_) -> undef.  %% undef, division by zero (inf/nan in OpenSCAD)
 
 scale(A, B) when is_number(A), is_number(B) -> 
     A * B;
@@ -837,8 +859,8 @@ builtin_functions() ->
       ?BIF("min",?vararg, fun scad_eval:bif_min/1),
       ?BIF("norm",["v"],#{ "v"=>1}, fun scad_eval:bif_norm/1),
       ?BIF("pow",["x","y"],#{ "x"=>1, "y"=>2},fun scad_eval:bif_pow/1),
-      ?BIF("rands",["min_value","max_value",{"value_count",1},
-		    {"seed_value",undef}],
+      ?BIF("rands",["min_value","max_value",{'=',"value_count",1},
+		    {'=',"seed_value",undef}],
 	   #{"min_value"=>1,"max_value"=>2, "value_count"=>3, "seed_value"=>4},
 	   fun scad_eval:bif_rands/1),
       ?BIFx("round", fun scad_eval:bif_round/1),
@@ -867,21 +889,26 @@ bif_exp([X]) -> math:exp(X).
 bif_floor([X]) -> trunc(math:floor(X)).
 bif_ln([X]) -> math:log(X).
 bif_len([X]) ->
-    if is_binary(X) -> byte_size(X); %%fixme
-       is_list(X) -> length(X)
+    if is_binary(X) -> length(unicode:characters_to_list(X));
+       is_list(X) -> length(X);
+       true -> undef
     end.
 bif_log([X]) -> math:log10(X).
 bif_lookup([K,KV]) -> lookup(K,KV).
 bif_max(Xs) ->
     case Xs of
+	[[]] -> undef;
 	[V] when is_list(V) -> lists:max(V);
 	[X,Y] when is_number(X), is_number(Y) -> max(X,Y);
+	[] -> undef;
 	_ -> lists:max(Xs)
     end.
 bif_min(Xs) ->
     case Xs of
+	[[]] -> undef;
 	[V] when is_list(V) -> lists:min(V);
 	[X,Y] when is_number(X), is_number(Y) -> min(X,Y);
+	[] -> undef;
 	_ -> lists:min(Xs)
     end.
 bif_norm([V]) -> norm(V).
@@ -972,7 +999,8 @@ builtin_modules() ->
       ?BIM("children", ?vararg, fun scad_eval:bim_children/3),
       ?BIM("intersection",[], fun scad_eval:bim_intersection/3),
       ?BIM("union",[], fun scad_eval:bim_union/3),
-      ?BIM("difference",[], fun scad_eval:bim_difference/3)
+      ?BIM("difference",[], fun scad_eval:bim_difference/3),
+      ?BIM("hull",[], fun scad_eval:bim_hull/3)
       %% ADD more operations/objects and transformations
      }.
 
@@ -989,11 +1017,35 @@ bim_difference([], Child, Scope) ->
     Children = child(Child, Scope),
     #object {type=difference, children=Children}.
 
+bim_hull([], Child, Scope) ->
+    Children = child(Child, Scope),
+    #object {type=hull, children=Children}.
+
 bim_intersection([], Child, Scope) ->
     Children = child(Child, Scope),
     #object {type=intersection, children=Children}.
 
 %% FIXME: display floats/strings native/better
+%% assert(condition, message): a warning when false, then on
+bim_assert(Args, Child, Scope) ->
+    case args(Args, Scope) of
+	[C | Rest] ->
+	    case bool(assert_value(C)) of
+		true -> ok;
+		false ->
+		    Msg = [format_value(assert_value(M)) || M <- Rest],
+		    io:format("~sWARNING: assertion failed ~s\n", [?OUTPUT_PREFIX, Msg])
+	    end;
+	[] -> ok
+    end,
+    case Child of
+	empty -> true;
+	_ -> stmt(Child, Scope)
+    end.
+
+assert_value({_Name, V}) -> V;
+assert_value(V) -> V.
+
 bim_echo(Args, _Child, Scope) ->
     As = args(Args, Scope),
     ?dbg("echo: args = ~p\n", [As]),
@@ -1004,15 +1056,16 @@ bim_children([], _Child, Scope) ->
     maps:get(children, Scope);  %% flatten? filter true?
 bim_children([A], _Child, Scope) ->
     Cs = maps:get(children, Scope),
+    Nth = fun(J) when is_number(J), J >= 0, J < length(Cs) -> [lists:nth(floor(J)+1, Cs)];
+	     (_) -> []
+	  end,
     case expr(A, Scope) of
-	I when is_integer(I) ->
-	    lists:nth(I+1, Cs);
 	{range,{S,I,E}} ->
-	    List = sequence(S, E, I),
-	    lists:map(
-	      fun(J) ->
-		      lists:nth(J+1,Cs)
-	      end, List)
+	    lists:append([Nth(J) || J <- sequence(S, E, I)]);
+	Is when is_list(Is) ->
+	    lists:append([Nth(J) || J <- Is]);
+	I ->
+	    case Nth(I) of [C] -> C; [] -> true end
     end.
 
 bim_translate([V], Child, Scope) ->
@@ -1035,12 +1088,13 @@ bim_cylinder([H,R,R1,R2,Center,D,D1,D2|Dyn], Child, Scope) ->
     Children = child(Child, Scope),
     DParams = get_dyn([{"$fa",'$fa'},{"$fs",'$fs'},{"$fn",'$fn'}], Dyn),
     HH = if H =:= undef -> 1; true -> H end,
+    RR = if R =:= undef -> 1; true -> R end,  %% OpenSCAD: r = 1
     RR1 = if D1 == undef, D /= undef -> D/2;
-	     D1 == undef -> if R1 == undef -> R; true -> R1 end;
+	     D1 == undef -> if R1 == undef -> RR; true -> R1 end;
 	     true -> D1/2
 	  end,
     RR2 = if D2 == undef, D /= undef -> D/2;
-	     D2 == undef -> if R2 == undef -> R; true -> R2 end;
+	     D2 == undef -> if R2 == undef -> RR; true -> R2 end;
 	     true -> D2/2
 	  end,
     Center1 = if Center =:= undef -> false; true -> Center end,
