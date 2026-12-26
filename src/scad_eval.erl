@@ -25,6 +25,9 @@
 -export([bim_translate/3, bim_rotate/3, bim_scale/3]).
 -export([bim_color/3]).
 -export([bim_cylinder/3, bim_sphere/3, bim_cube/3]).
+-export([bim_import/3, bif_dxf_dim/2, bif_dxf_cross/2]).
+-export([bim_square/3, bim_circle/3, bim_polygon/3,
+	 bim_linear_extrude/3, bim_rotate_extrude/3]).
 	 
 -export([bif_cos/1, bif_sin/1, bif_tan/1, bif_acos/1, bif_asin/1, 
 	 bif_atan/1, bif_atan2/1]).
@@ -93,8 +96,11 @@ stmt_list(Stmts) ->
 %% As in OpenSCAD the assignments of a block are done before its
 %% objects (a module body may use a variable it sets further down).
 stmt_list_(Stmts0, Scope) ->
-    {Assigns, Rest} = lists:partition(fun({'=',_,_}) -> true; (_) -> false end, Stmts0),
-    Stmts = Assigns ++ Rest,
+    %% the file name first (assignments may read files: dxf_dim), then
+    %% the assignments, then the rest
+    {Files, Stmts1} = lists:partition(fun({file,_}) -> true; (_) -> false end, Stmts0),
+    {Assigns, Rest} = lists:partition(fun({'=',_,_}) -> true; (_) -> false end, Stmts1),
+    Stmts = Files ++ Assigns ++ Rest,
     Defs = [S || S <- Stmts, is_record(S, mod) orelse is_record(S, func)],
     stmt_list_(Stmts, Defs, define(Defs, Scope), []).
 
@@ -866,6 +872,12 @@ builtin_functions() ->
       ?BIFx("round", fun scad_eval:bif_round/1),
       ?BIFx("sign",  fun scad_eval:bif_sign/1),
       ?BIFx("sqrt",  fun scad_eval:bif_sqrt/1),
+      ?BIF("dxf_dim",["file","name","layer","origin","scale"],
+	   #{"file"=>1,"name"=>2,"layer"=>3,"origin"=>4,"scale"=>5},
+	   fun scad_eval:bif_dxf_dim/2),
+      ?BIF("dxf_cross",["file","layer","origin","scale"],
+	   #{"file"=>1,"layer"=>2,"origin"=>3,"scale"=>4},
+	   fun scad_eval:bif_dxf_cross/2),
       ?BIF("parent_module",["n"], #{ "n"=>1 },
 	   fun scad_eval:bif_parent_module/2),
       ?BIFx("str", fun scad_eval:bif_str/1),
@@ -979,6 +991,20 @@ builtin_modules() ->
 	   %% dyn = "$fa","$fs","$fn"
 	   #{"h"=>1,"r"=>2,"r1"=>3,"r2"=>4,"center"=>5,"d"=>6,"d1"=>7,"d2"=>8},
 	   fun scad_eval:bim_cylinder/3),
+      %% 2D
+      ?BIM("square",["size","center"], #{"size"=>1,"center"=>2},
+	   fun scad_eval:bim_square/3),
+      ?BIM("circle",["r","d"], #{"r"=>1,"d"=>2}, fun scad_eval:bim_circle/3),
+      ?BIM("import",["file","layer","convexity","origin","scale"],
+	   #{"file"=>1,"layer"=>2,"convexity"=>3,"origin"=>4,"scale"=>5},
+	   fun scad_eval:bim_import/3),
+      ?BIM("polygon",["points","paths","convexity"],
+	   #{"points"=>1,"paths"=>2,"convexity"=>3}, fun scad_eval:bim_polygon/3),
+      ?BIM("linear_extrude",["height","center","convexity","twist","slices","scale"],
+	   #{"height"=>1,"center"=>2,"convexity"=>3,"twist"=>4,"slices"=>5,"scale"=>6},
+	   fun scad_eval:bim_linear_extrude/3),
+      ?BIM("rotate_extrude",["angle","convexity"], #{"angle"=>1,"convexity"=>2},
+	   fun scad_eval:bim_rotate_extrude/3),
       ?BIM("sphere",["r","d"],
 	   %% dyn = "$fa", "$fs", "$fn"],
 	   #{"r"=>1,"d"=>2},
@@ -1086,7 +1112,7 @@ bim_color([C,Alpha], Child, Scope) ->
 
 bim_cylinder([H,R,R1,R2,Center,D,D1,D2|Dyn], Child, Scope) ->
     Children = child(Child, Scope),
-    DParams = get_dyn([{"$fa",'$fa'},{"$fs",'$fs'},{"$fn",'$fn'}], Dyn),
+    DParams = dyn(Dyn, Scope),
     HH = if H =:= undef -> 1; true -> H end,
     RR = if R =:= undef -> 1; true -> R end,  %% OpenSCAD: r = 1
     RR1 = if D1 == undef, D /= undef -> D/2;
@@ -1106,7 +1132,7 @@ bim_cylinder([H,R,R1,R2,Center,D,D1,D2|Dyn], Child, Scope) ->
 bim_sphere([R,D|Dyn], Child, Scope) ->
     %% io:format("R=~p, D=~p, Dyn=~p\n", [R, D, Dyn]),
     Children = child(Child, Scope),
-    DParams = get_dyn([{"$fa",'$fa'},{"$fs",'$fs'},{"$fn",'$fn'}], Dyn),
+    DParams = dyn(Dyn, Scope),
     R1 = if D == undef ->
 		 if R == undef -> 1; true -> R end;
 	    true ->
@@ -1134,10 +1160,92 @@ child(Stmt, Scope) ->
 	{Obj,_} -> [Obj]
     end.
 
-get_dyn([{Name,Key}|DVars], Dyn) ->
-    case proplists:get_value(Name, Dyn) of
-	undefined -> get_dyn(DVars, Dyn);
-	Val -> [{Key,Val} | get_dyn(DVars, Dyn)]
-    end;
-get_dyn([], _Dyn) ->
-    [].
+%% $fa, $fs and $fn: given to the call, else the ones in scope
+dyn(Dyn, Scope) ->
+    [{Key, case proplists:get_value(Name, Dyn) of
+	       undefined -> maps:get(Name, Scope, Default);
+	       V -> V
+	   end} || {Name, Key, Default} <- [{"$fa",'$fa',12}, {"$fs",'$fs',2},
+					    {"$fn",'$fn',0}]].
+
+%% 2D shapes and the extrusions
+%% import(file): a DXF file as a polygon (its layer, or all)
+bim_import([File,Layer,_Convexity,Origin,Scale|Dyn], Child, Scope) ->
+    _ = child(Child, Scope),
+    Path = import_path(File, Scope),
+    case string:lowercase(filename:extension(Path)) of
+	".dxf" ->
+	    Opts = maps:from_list([{layer, Layer}, {origin, Origin},
+				   {scale, if is_number(Scale) -> Scale; true -> 1 end}
+				   | dyn(Dyn, Scope)]),
+	    try scad_dxf:polygon(Path, Opts) of
+		{Points, Paths} ->
+		    #object{type=polygon, params=[{points,Points},{paths,Paths}],
+			    children=[]}
+	    catch
+		C:R ->
+		    io:format("~sWARNING: import ~s: ~p\n", [?OUTPUT_PREFIX, Path, {C,R}]),
+		    true
+	    end;
+	Ext ->
+	    io:format("~sWARNING: import ~s: ~s not supported\n",
+		      [?OUTPUT_PREFIX, Path, Ext]),
+	    true
+    end.
+
+%% a file name relative to the file being evaluated
+import_path(File, Scope) ->
+    Name = if is_binary(File) -> binary_to_list(File); true -> File end,
+    case filename:pathtype(Name) of
+	absolute -> Name;
+	_ -> filename:join(filename:dirname(maps:get(filename, Scope, ".")), Name)
+    end.
+
+bif_dxf_dim([File,Name,Layer,Origin,Scale], Scope) ->
+    N = if is_binary(Name) -> binary_to_list(Name); true -> Name end,
+    scad_dxf:dim(import_path(File, Scope), N,
+		 #{layer => Layer, origin => Origin,
+		   scale => if is_number(Scale) -> Scale; true -> 1 end}).
+
+bif_dxf_cross([File,Layer,Origin,Scale], Scope) ->
+    scad_dxf:cross(import_path(File, Scope),
+		   #{layer => Layer, origin => Origin,
+		     scale => if is_number(Scale) -> Scale; true -> 1 end}).
+
+bim_square([Size,Center|_], Child, Scope) ->
+    _ = child(Child, Scope),
+    Size1 = case Size of
+		undef -> [1,1];
+		N when is_number(N) -> [N,N];
+		[X,Y|_] -> [X,Y];
+		_ -> [1,1]
+	    end,
+    #object{type=square, params=[{size,Size1},{center,Center =:= true}],
+	    children=[]}.
+
+bim_circle([R,D|Dyn], Child, Scope) ->
+    _ = child(Child, Scope),
+    R1 = if is_number(D) -> D/2; is_number(R) -> R; true -> 1 end,
+    #object{type=circle, params=[{r,R1}|dyn(Dyn, Scope)], children=[]}.
+
+bim_polygon([Points,Paths|_], Child, Scope) ->
+    _ = child(Child, Scope),
+    #object{type=polygon, params=[{points,Points},{paths,Paths}], children=[]}.
+
+bim_linear_extrude([H,Center,_Convexity,Twist,Slices,Scale|Dyn], Child, Scope) ->
+    #object{type=linear_extrude,
+	    params=[{height, if is_number(H) -> H; true -> 100 end},
+		    {center, Center =:= true},
+		    {twist, if is_number(Twist) -> Twist; true -> 0 end},
+		    {slices, Slices},
+		    {scale, if Scale =:= undef -> 1; true -> Scale end}
+		   | dyn(Dyn, Scope)],
+	    children=child(Child, Scope)}.
+
+bim_rotate_extrude([Angle,_Convexity|Dyn], Child, Scope) ->
+    #object{type=rotate_extrude,
+	    params=[{angle, if is_number(Angle) -> Angle; true -> 360 end}
+		   | dyn(Dyn, Scope)],
+	    children=child(Child, Scope)}.
+
+

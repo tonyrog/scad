@@ -40,7 +40,8 @@ string(Data) ->
 string(Data,Opts) when is_list(Opts) ->
     case scad:parse_string(Data) of
 	{ok, Stmt} ->
-	    lint(Stmt, [{filename, "*string*"}|Opts]);
+	    %% a filename in Opts: where the string's files are looked up
+	    lint(Stmt, Opts ++ [{filename, "*string*"}]);
 	Error ->
 	    Error
     end.
@@ -56,7 +57,7 @@ lint(Stmts, Opts) when is_list(Stmts), is_list(Opts) ->
     Defs = get_defs(Opts),
     Stmt1 = Defs ++ input(Stmts1,[],[]) ++ Defs,
     Defined = [Var || {assign,_,{id,_,Var},_} <- Defs],
-    stmt_list(Stmt1, #{defined => Defined}).
+    stmt_list(Stmt1, #{defined => Defined, filename => Filename}).
 
 %% fixme: sort stmt_list 
 %%    variables    - keep last assignments
@@ -133,8 +134,10 @@ filter_use([]) ->
 
 stmt_list(Stmts,St) when is_list(Stmts), is_map(St) ->
     %% a variable set with -D (like $t) is not a constant here
+    %% filename: for files read when folding (dxf_dim, dxf_cross)
     Bound = maps:without(maps:get(defined, St, []),
-			 scad_eval:default_scope()),
+			 (scad_eval:default_scope())#{filename =>
+							  maps:get(filename, St, "unknown")}),
     case stmt_list_(Stmts,sets:new(),sets:new(),declare(Stmts,Bound),[],St) of
 	{Stmts1,_Use1,_Set1,_Bound1} ->
 	    {ok, Stmts1}
