@@ -25,7 +25,7 @@
 -export([bim_translate/3, bim_rotate/3, bim_scale/3]).
 -export([bim_color/3]).
 -export([bim_cylinder/3, bim_sphere/3, bim_cube/3]).
--export([bim_import/3, bif_dxf_dim/2, bif_dxf_cross/2]).
+-export([bim_import/3, bif_dxf_dim/2, bif_dxf_cross/2, bim_text/3]).
 -export([bim_square/3, bim_circle/3, bim_polygon/3,
 	 bim_linear_extrude/3, bim_rotate_extrude/3]).
 	 
@@ -214,7 +214,12 @@ for([{'=',Var,Range}|Args], Stmts, Scope) ->
 				Sb = set(Var, Val, Sa),
 				{Obj,Sc} = for(Args, Stmts, Sb),
 				{append(Obj,Acc),Sc}
-			end, {[],Scope}, Vec)
+			end, {[],Scope}, Vec);
+	One when is_number(One); is_boolean(One) ->  %% one value: once
+	    {Obj,Sc} = for(Args, Stmts, set(Var, One, Scope)),
+	    {append(Obj,[]),Sc};
+	_ ->  %% undef: nothing
+	    {[],Scope}
     end;
 for([], Smts, Scope) ->
     stmt(Smts, Scope).
@@ -419,6 +424,8 @@ lc_for([{'=',Var,RangeExpr}|Args], Element, Scope) ->
 	    lists:append([Each(Val) || Val <- Vec]);
 	Bin when is_binary(Bin) ->  %% a string: its characters
 	    lists:append([Each(<<C/utf8>>) || <<C/utf8>> <= Bin]);
+	N when is_number(N); is_boolean(N) ->  %% one value: once
+	    Each(N);
 	_ ->
 	    []
     end;
@@ -773,8 +780,9 @@ dot_([A|As], [B|Bs]) when is_number(A), is_number(B) ->
 dot_([], []) -> 0.
 
 
+%% 2D: a number, as OpenSCAD (the z of the 3D cross product)
 cross([A1,A2], [B1,B2]) ->
-    [A1*B2 - A2*B1];
+    A1*B2 - A2*B1;
 cross([A1,A2,A3], [B1,B2,B3]) ->
     [A2*B3 - A3*B2, A3*B1 - A1*B3, A1*B2 - A2*B1].
 
@@ -880,7 +888,7 @@ builtin_functions() ->
 	   fun scad_eval:bif_dxf_cross/2),
       ?BIF("parent_module",["n"], #{ "n"=>1 },
 	   fun scad_eval:bif_parent_module/2),
-      ?BIFx("str", fun scad_eval:bif_str/1),
+      ?BIF("str",?vararg, fun scad_eval:bif_str/1),
       ?BIFx("chr", fun scad_eval:bif_chr/1),
       ?BIFx("ord", fun scad_eval:bif_ord/1),
       ?BIFx("is_string", fun scad_eval:bif_is_string/1),
@@ -938,7 +946,8 @@ bif_rands(Xs) ->
 	    D = B-A,
 	    [A+D*rand:uniform() || _ <- lists:seq(1,N)]
     end.
-bif_round([X]) -> round(X).
+bif_round([X]) when is_number(X) -> round(X);
+bif_round([_]) -> undef.
 bif_sign([X]) ->
     if X > 0 -> 1;
        X < 0 -> -1;
@@ -959,7 +968,37 @@ bif_atan([X]) -> rad2deg(math:atan(X)).
 bif_atan2([Y,X]) -> rad2deg(math:atan2(Y,X)).
 
 %% FIXME str/chr/ord need better treatment
-bif_str([X]) -> io_lib:format("~p", [X]).
+%% str(...): the values one after another, a string as it is, numbers
+%% as OpenSCAD writes them (6 significant digits)
+bif_str(Xs) when is_list(Xs) ->
+    unicode:characters_to_binary([str_value(X) || X <- Xs]).
+
+str_value(B) when is_binary(B) -> B;
+str_value(X) -> str_format(X).
+
+str_format(I) when is_integer(I) -> integer_to_list(I);
+str_format(F) when is_float(F), F == trunc(F), abs(F) < 1.0e15 ->
+    integer_to_list(trunc(F));
+str_format(F) when is_float(F) ->
+    S = lists:flatten(io_lib:format("~.6g", [F])),
+    case string:split(S, "e") of
+	[M, E] -> strip0(M) ++ "e" ++ E;
+	[M] -> strip0(M)
+    end;
+str_format(B) when is_binary(B) -> [$", B, $"];
+str_format(L) when is_list(L) ->
+    ["[", lists:join(", ", [str_format(X) || X <- L]), "]"];
+str_format(true) -> "true";
+str_format(false) -> "false";
+str_format(undef) -> "undef";
+str_format(X) -> format_value(X).
+
+strip0(M) ->
+    case lists:member($., M) of
+	true -> string:trim(string:trim(M, trailing, "0"), trailing, ".");
+	false -> M
+    end.
+
 bif_chr([X]) -> [X].
 bif_ord([X]) -> hd(X).
 
@@ -992,6 +1031,11 @@ builtin_modules() ->
 	   #{"h"=>1,"r"=>2,"r1"=>3,"r2"=>4,"center"=>5,"d"=>6,"d1"=>7,"d2"=>8},
 	   fun scad_eval:bim_cylinder/3),
       %% 2D
+      ?BIM("text",["text","size","font","halign","valign","spacing",
+		   "direction","language","script"],
+	   #{"text"=>1,"size"=>2,"font"=>3,"halign"=>4,"valign"=>5,
+	     "spacing"=>6,"direction"=>7,"language"=>8,"script"=>9},
+	   fun scad_eval:bim_text/3),
       ?BIM("square",["size","center"], #{"size"=>1,"center"=>2},
 	   fun scad_eval:bim_square/3),
       ?BIM("circle",["r","d"], #{"r"=>1,"d"=>2}, fun scad_eval:bim_circle/3),
@@ -1227,6 +1271,44 @@ bim_circle([R,D|Dyn], Child, Scope) ->
     _ = child(Child, Scope),
     R1 = if is_number(D) -> D/2; is_number(R) -> R; true -> 1 end,
     #object{type=circle, params=[{r,R1}|dyn(Dyn, Scope)], children=[]}.
+
+%% text: a 2D shape, its outlines made where it is drawn (from the font)
+bim_text([Text,Size,Font,HAlign,VAlign,Spacing,Direction,_Lang,_Script|Dyn],
+	 Child, Scope) ->
+    _ = child(Child, Scope),
+    Str = fun(V, _D) when is_binary(V) -> binary_to_list(V);
+	     (V, D) -> case io_lib:char_list(V) andalso V =/= [] of
+			   true -> V;
+			   false -> D
+		       end
+	  end,
+    T = case Text of
+	    B when is_binary(B) -> utf8(unicode:characters_to_list(B));
+	    L when is_list(L) -> case io_lib:char_list(L) of
+				     true -> utf8(L);
+				     false -> lists:flatten(format_value(L))
+				 end;
+	    undef -> "";
+	    V -> lists:flatten(format_value(V))
+	end,
+    #object{type=text,
+	    params=[{text, T},
+		    {size, if is_number(Size) -> Size; true -> 10 end},
+		    {font, Str(Font, "")},
+		    {halign, Str(HAlign, "left")},
+		    {valign, Str(VAlign, "baseline")},
+		    {spacing, if is_number(Spacing) -> Spacing; true -> 1 end},
+		    {direction, Str(Direction, "ltr")}
+		    | dyn(Dyn, Scope)],
+	    children=[]}.
+
+%% the scanner gives a string's bytes: as UTF-8 when they are that
+utf8(L) ->
+    case lists:all(fun(C) -> C < 256 end, L) andalso
+	unicode:characters_to_list(list_to_binary(L), utf8) of
+	U when is_list(U) -> U;
+	_ -> L
+    end.
 
 bim_polygon([Points,Paths|_], Child, Scope) ->
     _ = child(Child, Scope),
